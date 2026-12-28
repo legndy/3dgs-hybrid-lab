@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+data/
+outputs/
+experiments/
+work/
+*.ply
+*.pt
+*.pth
+*.tgz
+*.zip
+.DS_Store
