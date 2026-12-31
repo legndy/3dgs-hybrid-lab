@@ -274,6 +274,29 @@ def _install_fast_gsplat(
     return gsplat_dir, help_text
 
 
+def _ensure_downscaled_images(data_dir: Path, factor: int = 2) -> Path:
+    """Create COLMAP-style `images_{factor}/` directory if missing."""
+    src_dir = data_dir / "images"
+    dst_dir = data_dir / f"images_{factor}"
+    if factor <= 1:
+        return src_dir
+    if dst_dir.is_dir() and len(list(dst_dir.glob("*"))) == len(list(src_dir.glob("*"))):
+        return dst_dir
+    from PIL import Image
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    src_files = sorted(p for p in src_dir.iterdir() if p.is_file())
+    for p in src_files:
+        with Image.open(p) as im:
+            w, h = im.size
+            new_w = max(w // factor, 1)
+            new_h = max(h // factor, 1)
+            resized = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            resized.save(dst_dir / p.name, quality=95)
+    print(f"[IMAGES] Created {dst_dir} ({len(src_files)} images, factor={factor}).", flush=True)
+    return dst_dir
+
+
 def _run_experiments(
     gsplat_dir: Path,
     help_text: str,
@@ -285,6 +308,8 @@ def _run_experiments(
     trainer = gsplat_dir / "examples" / "simple_trainer.py"
     gt_dir = work_prep / "gt_colmap"
     vggt_dir = work_prep / "vggt_colmap"
+    _ensure_downscaled_images(gt_dir, factor=2)
+    _ensure_downscaled_images(vggt_dir, factor=2)
 
     has_save_ply = "--save-ply" in help_text or "--save_ply" in help_text
     has_ply_steps = "--ply-steps" in help_text or "--ply_steps" in help_text
