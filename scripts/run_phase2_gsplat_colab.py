@@ -20,6 +20,7 @@ import argparse
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -503,8 +504,12 @@ def _render_lateral_shift_in_norm_space(
         sys.path.insert(0, examples_dir)
     from datasets.colmap import Parser
 
+    def _ckpt_step(p: Path) -> int:
+        m = re.search(r"ckpt_(\d+)", p.stem)
+        return int(m.group(1)) if m else -1
+
     ckpt_dir = work_exp / exp_name / "ckpts"
-    ckpts = sorted(ckpt_dir.glob("ckpt_*.pt")) if ckpt_dir.is_dir() else []
+    ckpts = sorted(ckpt_dir.glob("ckpt_*.pt"), key=_ckpt_step) if ckpt_dir.is_dir() else []
     if not ckpts:
         print(f"[SKIP] No ckpt found for {exp_name} in {ckpt_dir}", flush=True)
         return None
