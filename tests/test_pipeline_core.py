@@ -41,6 +41,11 @@ from eval_pose_and_lateral_shift import (
     umeyama_sim3,
 )
 from prepare_nuscenes_colmap import filter_points_in_boxes
+from run_phase2_round2_vggt_fix import (
+    compute_unpadded_mask_and_scaled_K,
+    median_3nn_distance,
+    voxel_downsample_points,
+)
 
 
 def _random_rotation_matrix(rng: np.random.Generator) -> np.ndarray:
@@ -252,6 +257,87 @@ class TestColabNotebookStructure(unittest.TestCase):
             src = "".join(cell["source"])
             # Parse every non-magic Python cell cleanly
             ast.parse(src, filename=f"{nb_path.name}#cell_{idx}")
+
+
+class TestRound2VGGTFixHelpers(unittest.TestCase):
+    def test_unpadded_mask_and_scaled_K_reprojection(self) -> None:
+        # Simulate nuScenes 1600x900 padded vertically into 1024x1024:
+        # scaled height = 900 * (1024 / 1600) = 576, top/bottom pad = 224 px each
+        orig_w, orig_h = 1600.0, 900.0
+        img_load_res = 1024
+        vggt_res = 518
+        orig_coords_row = [0.0, 224.0, 1024.0, 800.0, orig_w, orig_h]
+        gt_K = np.array(
+            [
+                [1266.417, 0.0, 816.267],
+                [0.0, 1266.417, 491.507],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+        margin = 2
+        mask, K_518 = compute_unpadded_mask_and_scaled_K(
+            orig_coords_row, img_load_res, vggt_res, gt_K, margin=margin
+        )
+        self.assertEqual(mask.shape, (vggt_res, vggt_res))
+        self.assertEqual(mask.dtype, np.bool_)
+
+        scale_to_vggt = vggt_res / float(img_load_res)
+        u1, v1 = orig_coords_row[0] * scale_to_vggt, orig_coords_row[1] * scale_to_vggt
+        u2, v2 = orig_coords_row[2] * scale_to_vggt, orig_coords_row[3] * scale_to_vggt
+
+        # Top/bottom padding strips and left/right margin must be strictly False
+        self.assertFalse(np.any(mask[: int(np.floor(v1 + margin)), :]))
+        self.assertFalse(np.any(mask[int(np.ceil(v2 - margin)) :, :]))
+        self.assertFalse(np.any(mask[:, :margin]))
+        self.assertFalse(np.any(mask[:, vggt_res - margin :]))
+        # Interior center pixel must be True
+        self.assertTrue(mask[vggt_res // 2, vggt_res // 2])
+
+        # Exact ray/reprojection identity: unproject (u_518, v_518) with K_518 at Z
+        # and reproject with gt_K must recover (u_orig, v_orig) within 1e-9 px.
+        resize_ratio = max(orig_w, orig_h) / float(vggt_res)
+        test_orig_pts = np.array(
+            [[100.0, 50.0], [800.0, 450.0], [1499.5, 845.25], [816.267, 491.507]]
+        )
+        depths = np.array([2.5, 10.0, 35.7, 1.2])
+        for (u_orig, v_orig), Z in zip(test_orig_pts, depths):
+            u_518 = u1 + u_orig / resize_ratio
+            v_518 = v1 + v_orig / resize_ratio
+            X = (u_518 - K_518[0, 2]) * Z / K_518[0, 0]
+            Y = (v_518 - K_518[1, 2]) * Z / K_518[1, 1]
+            u_rec = gt_K[0, 0] * X / Z + gt_K[0, 2]
+            v_rec = gt_K[1, 1] * Y / Z + gt_K[1, 2]
+            self.assertAlmostEqual(float(u_rec), float(u_orig), delta=1e-9)
+            self.assertAlmostEqual(float(v_rec), float(v_orig), delta=1e-9)
+
+    def test_voxel_downsample_spreads_clusters_and_caps(self) -> None:
+        rng = np.random.default_rng(7)
+        # Create dense micro-clusters scattered across a 10x10x10 volume
+        centers = rng.uniform(-5.0, 5.0, size=(300, 3))
+        jitter = rng.normal(scale=1e-4, size=(300, 12, 3))
+        pts = (centers[:, None, :] + jitter).reshape(-1, 3)
+        # Inject a NaN point to confirm non-finite filtering
+        pts = np.vstack([pts, np.array([[np.nan, 0.0, 0.0], [np.inf, 1.0, 2.0]])])
+        rgb = rng.integers(0, 256, size=(pts.shape[0], 3), dtype=np.uint8)
+
+        d_before = median_3nn_distance(pts, sample_size=512, seed=42)
+        ds_xyz, ds_rgb, voxel_size = voxel_downsample_points(
+            pts, rgb, target_max_points=200, grid_div=60, seed=42
+        )
+        d_after = median_3nn_distance(ds_xyz, sample_size=512, seed=42)
+
+        self.assertTrue(np.all(np.isfinite(ds_xyz)))
+        self.assertGreater(voxel_size, 0.0)
+        self.assertLessEqual(ds_xyz.shape[0], 200)
+        self.assertEqual(ds_xyz.shape[0], ds_rgb.shape[0])
+        self.assertGreater(d_after, d_before * 10.0)
+
+    def test_round2_script_ast_valid(self) -> None:
+        script_path = PROJECT_ROOT / "scripts" / "run_phase2_round2_vggt_fix.py"
+        self.assertTrue(script_path.is_file(), f"Missing script: {script_path}")
+        ast.parse(script_path.read_text(encoding="utf-8"), filename=script_path.name)
 
 
 if __name__ == "__main__":
