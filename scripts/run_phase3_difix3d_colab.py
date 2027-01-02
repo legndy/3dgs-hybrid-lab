@@ -304,7 +304,10 @@ def _pip_install_pinned(packages: Sequence[str]) -> None:
         return
     import torch
 
-    pins = [f"torch=={torch.__version__.split('+')[0]}"]
+    pins = [
+        f"torch=={torch.__version__.split('+')[0]}",
+        f"numpy=={np.__version__}",
+    ]
     try:
         import torchvision
 
@@ -735,6 +738,44 @@ def _prepare_and_train_3cam(
 # ---------------------------------------------------------------------------
 
 
+def _apply_diffusers_compat_shims(local_difix_dir: Path) -> None:
+    """Patch local Difix3D+ custom modules for modern diffusers>=0.43 without downgrading."""
+    vae_py = local_difix_dir / "vae" / "autoencoder_kl.py"
+    if vae_py.is_file():
+        txt = vae_py.read_text(encoding="utf-8")
+        if "PeftAdapterMixin" not in txt:
+            txt = txt.replace(
+                "from diffusers.loaders import FromOriginalVAEMixin",
+                "from diffusers.loaders import FromOriginalModelMixin as FromOriginalVAEMixin, PeftAdapterMixin",
+            )
+            txt = txt.replace(
+                "class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalVAEMixin):",
+                "class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalVAEMixin, PeftAdapterMixin):\n    _hf_peft_config_loaded = False",
+            )
+            vae_py.write_text(txt, encoding="utf-8")
+            print("[DIFIX] Patched local vae/autoencoder_kl.py for PeftAdapterMixin.", flush=True)
+
+    import importlib as _importlib
+    import diffusers.loaders as _loaders
+    import diffusers.models.embeddings as _emb
+
+    if not hasattr(_emb, "PositionNet"):
+        class _PositionNetStub:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise RuntimeError("PositionNet (GLIGEN) is unused by Difix.")
+
+        _emb.PositionNet = _PositionNetStub
+    if not hasattr(_loaders, "FromOriginalVAEMixin") and hasattr(_loaders, "FromOriginalModelMixin"):
+        _loaders.FromOriginalVAEMixin = _loaders.FromOriginalModelMixin
+    if "diffusers.models.unet_2d_blocks" not in sys.modules:
+        try:
+            sys.modules["diffusers.models.unet_2d_blocks"] = _importlib.import_module(
+                "diffusers.models.unets.unet_2d_blocks"
+            )
+        except Exception:
+            pass
+
+
 def _load_difix_pipeline(
     local_difix_dir: Path, repos_root: Path
 ) -> Tuple[Any, Dict[str, Any]]:
@@ -742,6 +783,9 @@ def _load_difix_pipeline(
 
     files = sorted(p.relative_to(local_difix_dir).as_posix() for p in local_difix_dir.rglob("*") if p.is_file())
     print(f"[DIFIX] Found {len(files)} files in {local_difix_dir}. Sample: {files[:12]}", flush=True)
+
+    # Apply diffusers>=0.43 compatibility shims on local copy before importing custom modules
+    _apply_diffusers_compat_shims(local_difix_dir)
 
     # Check if DifixPipeline class needs cloning nv-tlabs/Difix3D
     pipeline_cls = None
