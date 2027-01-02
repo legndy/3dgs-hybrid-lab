@@ -336,23 +336,26 @@ def _pip_install_pinned(packages: Sequence[str]) -> None:
 def _ensure_dependencies(drive_lab: Path, repos_root: Path) -> Path:
     import torch
 
-    # Install gsplat from cached fast wheel if missing
-    try:
-        import gsplat
+    # Ensure gsplat repo (for examples/simple_trainer.py, datasets/colmap.py, and optional wheel build)
+    gsplat_dir = repos_root / "gsplat"
+    repos_root.mkdir(parents=True, exist_ok=True)
+    if not gsplat_dir.is_dir():
+        _run_cmd(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/nerfstudio-project/gsplat.git",
+                str(gsplat_dir),
+            ]
+        )
+        _run_cmd(
+            ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"],
+            cwd=gsplat_dir,
+        )
 
-        print(f"[OK] gsplat already installed: {gsplat.__version__}", flush=True)
-    except ImportError:
-        props = torch.cuda.get_device_properties(0)
-        pyver = f"{sys.version_info.major}{sys.version_info.minor}"
-        cu_nodot = (torch.version.cuda or "cpu").replace(".", "")
-        cc_nodot = f"{props.major}{props.minor}"
-        cache_dir = drive_lab / "wheels" / f"cp{pyver}_cu{cu_nodot}_sm{cc_nodot}_fast"
-        whls = sorted(cache_dir.glob("gsplat-*.whl"))
-        if not whls:
-            raise RuntimeError(f"gsplat not installed and no cached wheel in {cache_dir}")
-        _run_cmd(["pip", "install", "--no-deps", "--force-reinstall", str(whls[-1])])
-
-    # Check pure-Python / non-torch deps
+    # Check pure-Python / non-torch deps first (ninja needed if building wheel)
     req_map = {
         "torchmetrics": "torchmetrics>=1.5.0",
         "lpips": "lpips",
@@ -386,27 +389,53 @@ def _ensure_dependencies(drive_lab: Path, repos_root: Path) -> Path:
     else:
         print("[OK] All Phase 3 Python dependencies already available.", flush=True)
 
+    # Install gsplat from cached fast wheel for this GPU arch, or build & cache it
+    try:
+        import gsplat
+
+        print(f"[OK] gsplat already installed: {gsplat.__version__}", flush=True)
+    except ImportError:
+        props = torch.cuda.get_device_properties(0)
+        pyver = f"{sys.version_info.major}{sys.version_info.minor}"
+        cu_nodot = (torch.version.cuda or "cpu").replace(".", "")
+        cc_nodot = f"{props.major}{props.minor}"
+        cache_dir = drive_lab / "wheels" / f"cp{pyver}_cu{cu_nodot}_sm{cc_nodot}_fast"
+        whls = sorted(cache_dir.glob("gsplat-*.whl"))
+        if not whls:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            print(
+                f"[BUILD] No cached gsplat wheel for sm_{cc_nodot}; building fast wheel "
+                f"into {cache_dir} ...",
+                flush=True,
+            )
+            env = os.environ.copy()
+            env["BUILD_EXPERIMENTAL"] = "0"
+            env["BUILD_3DGUT"] = "0"
+            env["BUILD_2DGS"] = "0"
+            env["NUM_CHANNELS"] = "1,3,4"
+            env["TORCH_CUDA_ARCH_LIST"] = f"{props.major}.{props.minor}"
+            env["MAX_JOBS"] = "4"
+            build_dt, _ = _run_cmd(
+                [
+                    "pip",
+                    "wheel",
+                    "--no-build-isolation",
+                    "--no-deps",
+                    "-w",
+                    str(cache_dir),
+                    str(gsplat_dir),
+                ],
+                env=env,
+            )
+            os.sync()
+            whls = sorted(cache_dir.glob("gsplat-*.whl"))
+            if not whls:
+                raise RuntimeError(f"gsplat wheel build completed ({build_dt:.1f}s) but no .whl in {cache_dir}")
+            print(f"[BUILD] Cached {whls[-1]} ({build_dt:.1f}s)", flush=True)
+        _run_cmd(["pip", "install", "--no-deps", "--force-reinstall", str(whls[-1])])
+
     # Confirm torch was NOT downgraded
     print(f"[CHECK] torch={torch.__version__} | cuda={torch.version.cuda}", flush=True)
-
-    # Ensure gsplat repo (for examples/simple_trainer.py & datasets/colmap.py)
-    gsplat_dir = repos_root / "gsplat"
-    repos_root.mkdir(parents=True, exist_ok=True)
-    if not gsplat_dir.is_dir():
-        _run_cmd(
-            [
-                "git",
-                "clone",
-                "--depth",
-                "1",
-                "https://github.com/nerfstudio-project/gsplat.git",
-                str(gsplat_dir),
-            ]
-        )
-        _run_cmd(
-            ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"],
-            cwd=gsplat_dir,
-        )
     return gsplat_dir
 
 
@@ -523,22 +552,46 @@ def _locate_nuscenes_mini(drive_lab: Path, work_root: Path) -> Path:
     # Extract cached tarball if available
     tar_candidates = [
         drive_lab / "data" / "v1.0-mini.tgz",
+        work_root / "v1.0-mini.tgz",
         Path("/content/data/v1.0-mini.tgz"),
         Path("/content/drive/MyDrive/datasets/v1.0-mini.tgz"),
     ]
-    for tp in tar_candidates:
-        if tp.is_file():
-            dst = work_root / "nuscenes_mini"
-            dst.mkdir(parents=True, exist_ok=True)
-            t0 = time.time()
-            print(f"[EXTRACT] Extracting {tp} -> {dst} ...", flush=True)
-            with tarfile.open(tp, "r:gz") as tf:
-                tf.extractall(dst)
-            print(f"[EXTRACT] Done in {time.time() - t0:.1f}s", flush=True)
-            if (dst / "v1.0-mini" / "scene.json").is_file():
-                return dst
+    tar_path = next((tp for tp in tar_candidates if tp.is_file() and tp.stat().st_size >= 100_000_000), None)
+    downloaded_local = False
+    if tar_path is None:
+        tar_path = work_root / "v1.0-mini.tgz"
+        work_root.mkdir(parents=True, exist_ok=True)
+        url = "https://www.nuscenes.org/data/v1.0-mini.tgz"
+        print(f"[DOWNLOAD] Fetching {url} -> {tar_path} ...", flush=True)
+        dl_dt, rc = _run_cmd(["wget", "-c", "-q", "--show-progress", "-O", str(tar_path), url], check=False)
+        if rc != 0 or not tar_path.is_file() or tar_path.stat().st_size < 100_000_000:
+            print(f"[WARN] wget failed (rc={rc}, dt={dl_dt:.1f}s); trying curl...", flush=True)
+            _run_cmd(["curl", "-L", "-f", "-o", str(tar_path), url], check=False)
+        if tar_path.is_file() and tar_path.stat().st_size >= 100_000_000:
+            downloaded_local = True
+            print(f"[DOWNLOAD] Got {tar_path.stat().st_size / 1e9:.2f} GB", flush=True)
+        else:
+            raise FileNotFoundError(
+                "Could not locate or download nuScenes v1.0-mini.tgz."
+            )
+
+    dst = work_root / "nuscenes_mini"
+    dst.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    print(f"[EXTRACT] Extracting {tar_path} -> {dst} ...", flush=True)
+    with tarfile.open(tar_path, "r:gz") as tf:
+        tf.extractall(dst)
+    print(f"[EXTRACT] Done in {time.time() - t0:.1f}s", flush=True)
+    if downloaded_local:
+        try:
+            tar_path.unlink()
+            print(f"[CLEAN] Removed temporary tarball {tar_path}", flush=True)
+        except OSError:
+            pass
+    if (dst / "v1.0-mini" / "scene.json").is_file():
+        return dst
     raise FileNotFoundError(
-        "Could not locate extracted nuScenes v1.0-mini or v1.0-mini.tgz on Drive."
+        f"Extracted {tar_path} to {dst} but v1.0-mini/scene.json was not found."
     )
 
 
@@ -645,7 +698,7 @@ def _prepare_and_train_3cam(
             "--result_dir",
             str(out_exp_local),
             "--strategy.cap-max",
-            "600000",
+            "500000",
             "--max_steps",
             "10000",
             "--eval_steps",
@@ -729,7 +782,9 @@ def _load_difix_pipeline(
                 print(f"[WARN] DifixPipeline.from_pretrained failed ({exc}); falling back to DiffusionPipeline.", flush=True)
         return DiffusionPipeline.from_pretrained(str(local_difix_dir), **kwargs).to("cuda")
 
-    dtype_pref = torch.bfloat16
+    dtype_pref = (
+        torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+    )
     pipe = _try_load(dtype_pref)
     try:
         pipe.set_progress_bar_config(disable=True)
@@ -738,7 +793,7 @@ def _load_difix_pipeline(
 
     # Inspect __call__ signature so we only pass supported kwargs
     sig = inspect.signature(pipe.__call__)
-    print(f"[DIFIX] Loaded with dtype={dtype_pref}, call params={list(sig.parameters.keys())}", flush=True)
+    print(f"[DIFIX] Loaded with dtype={dtype_pref} (cc={torch.cuda.get_device_capability()}), call params={list(sig.parameters.keys())}", flush=True)
     info = {
         "dtype": str(dtype_pref),
         "call_params": list(sig.parameters.keys()),
@@ -1250,11 +1305,16 @@ def _run_difix_distillation(
         flush=True,
     )
 
-    # Pre-distillation val metrics
+    # Pre-distillation train & val metrics
+    pre_train = _eval_split_metrics(
+        trainset, means_orig, quats_orig, scales_orig, opac_orig, sh0_orig, shN_orig, sh_degree,
+        pose_adjust=pose_adjust, is_train=True
+    )
     pre_val = _eval_split_metrics(
         valset, means_orig, quats_orig, scales_orig, opac_orig, sh0_orig, shN_orig, sh_degree
     )
-    print(f"  [PRE-VAL] {pre_val}", flush=True)
+    print(f"  [PRE-TRAIN] {pre_train}", flush=True)
+    print(f"  [PRE-VAL]   {pre_val}", flush=True)
 
     # Collect ALL clean training references (on CPU to save VRAM)
     train_c2ws, train_imgs_u8 = _collect_all_train_refs(parser, trainset, pose_adjust)
@@ -1313,10 +1373,10 @@ def _run_difix_distillation(
 
     optimizer = torch.optim.Adam(
         [
-            {"params": [means], "lr": 5e-5 * max(scene_scale, 0.1)},
+            {"params": [means], "lr": 4e-5 * max(scene_scale, 0.1)},
             {"params": [sh0], "lr": 1.5e-3},
             {"params": [shN], "lr": 1e-4},
-            {"params": [scales_log], "lr": 2e-3},
+            {"params": [scales_log], "lr": 1e-3},
             {"params": [quats], "lr": 5e-4},
             {"params": [opacities_logit], "lr": 1.5e-2},
         ]
@@ -1427,10 +1487,15 @@ def _run_difix_distillation(
         sh0_f = sh0.detach()
         shN_f = shN.detach()
 
+    post_train = _eval_split_metrics(
+        trainset, means_f, quats_f, scales_f, opac_f, sh0_f, shN_f, sh_degree,
+        pose_adjust=pose_adjust, is_train=True
+    )
     post_val = _eval_split_metrics(
         valset, means_f, quats_f, scales_f, opac_f, sh0_f, shN_f, sh_degree
     )
-    print(f"  [POST-VAL] {post_val}", flush=True)
+    print(f"  [POST-TRAIN] {post_train}", flush=True)
+    print(f"  [POST-VAL]   {post_val}", flush=True)
 
     # Save distilled checkpoint
     out_dir = work_exp / out_name
@@ -1545,6 +1610,8 @@ def _run_difix_distillation(
             "wave2_opt": round(t_w2_opt, 2),
             "total": round(time.time() - t_all0, 2),
         },
+        "pre_train": pre_train,
+        "post_train": post_train,
         "pre_val": pre_val,
         "post_val": post_val,
         "off_traj_laplacian_mean": {
@@ -1688,13 +1755,23 @@ def main() -> int:
         )
         gsplat_dir = _ensure_dependencies(drive_lab, repos_root)
 
-        # Stage 1: Track A 3-Cam Rig Upgrade
+        # Stage 1: Track A 3-Cam Rig Upgrade (graceful fallback to 1-Cam distillation if download fails)
         track_a_3cam_meta: Dict[str, Any] = {"skipped": True}
+        has_3cam = False
         if not args.skip_3cam:
-            track_a_3cam_meta = _prepare_and_train_3cam(
-                args.scene_name, gsplat_dir, drive_lab, work_root,
-                drive_prep, work_prep, drive_exp, work_exp, force=args.force
-            )
+            try:
+                track_a_3cam_meta = _prepare_and_train_3cam(
+                    args.scene_name, gsplat_dir, drive_lab, work_root,
+                    drive_prep, work_prep, drive_exp, work_exp, force=args.force
+                )
+                has_3cam = bool(_sorted_ckpts(work_exp / "exp_a_gt_3cam_10k" / "ckpts"))
+            except Exception as exc:
+                print(
+                    f"[WARN] 3-Cam upgrade skipped due to error: {exc}\n"
+                    f"       Falling back to full Difix3D+ distillation on 1-Cam exp_a_gt_15k.",
+                    flush=True,
+                )
+                track_a_3cam_meta = {"skipped": True, "error": str(exc)}
 
         # Stage 2: Load & smoke-test nvidia/difix_ref
         pipe, difix_info = _load_difix_pipeline(local_difix, repos_root)
@@ -1705,14 +1782,26 @@ def main() -> int:
             gsplat_dir, pipe, work_prep, work_exp, drive_exp
         )
 
-        # Stage 4B: Track A 3-Cam Full Progressive Difix3D+ Distillation
+        # Stage 4B: Track A Full Progressive Difix3D+ Distillation (3-Cam if available, else 1-Cam fallback)
         track_a_3cam_difix_res: Optional[Dict[str, Any]] = None
-        if not args.skip_3cam and _sorted_ckpts(work_exp / "exp_a_gt_3cam_10k" / "ckpts"):
+        if has_3cam:
             track_a_3cam_difix_res = _run_difix_distillation(
                 gsplat_dir, pipe, work_prep, work_exp, drive_exp,
                 exp_name="exp_a_gt_3cam_10k",
                 out_name="exp_a_gt_3cam_difix",
                 data_subdir="gt_colmap_3cam",
+                pose_metrics_path=None,
+                apply_pose_opt=False,
+                cam_filter="CAM_FRONT",
+                wave1_steps=args.distill_steps_wave1,
+                wave2_steps=args.distill_steps_wave2,
+            )
+        elif _sorted_ckpts(work_exp / "exp_a_gt_15k" / "ckpts"):
+            track_a_3cam_difix_res = _run_difix_distillation(
+                gsplat_dir, pipe, work_prep, work_exp, drive_exp,
+                exp_name="exp_a_gt_15k",
+                out_name="exp_a_gt_1cam_difix",
+                data_subdir="gt_colmap",
                 pose_metrics_path=None,
                 apply_pose_opt=False,
                 cam_filter="CAM_FRONT",
