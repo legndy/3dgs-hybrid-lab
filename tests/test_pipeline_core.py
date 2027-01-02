@@ -46,6 +46,14 @@ from run_phase2_round2_vggt_fix import (
     median_3nn_distance,
     voxel_downsample_points,
 )
+from run_phase3_difix3d_colab import (
+    _is_cam_match,
+    build_lateral_shift_c2w,
+    compute_image_sharpness_laplacian,
+    pad_to_multiple,
+    select_nearest_reference_idx,
+    unpad_from_multiple,
+)
 
 
 def _random_rotation_matrix(rng: np.random.Generator) -> np.ndarray:
@@ -336,6 +344,59 @@ class TestRound2VGGTFixHelpers(unittest.TestCase):
 
     def test_round2_script_ast_valid(self) -> None:
         script_path = PROJECT_ROOT / "scripts" / "run_phase2_round2_vggt_fix.py"
+        self.assertTrue(script_path.is_file(), f"Missing script: {script_path}")
+        ast.parse(script_path.read_text(encoding="utf-8"), filename=script_path.name)
+
+
+class TestPhase3DifixHelpers(unittest.TestCase):
+    def test_pad_and_unpad_multiple_exact_800x450(self) -> None:
+        rng = np.random.default_rng(11)
+        img = rng.integers(0, 256, size=(450, 800, 3), dtype=np.uint8)
+        padded, (orig_h, orig_w) = pad_to_multiple(img, mult=16)
+        self.assertEqual((orig_h, orig_w), (450, 800))
+        self.assertEqual(padded.shape, (464, 800, 3))
+        self.assertEqual(padded.shape[0] % 16, 0)
+        self.assertEqual(padded.shape[1] % 16, 0)
+        restored = unpad_from_multiple(padded, orig_h, orig_w)
+        np.testing.assert_array_equal(restored, img)
+
+    def test_select_nearest_reference_idx(self) -> None:
+        refs = []
+        for x in (0.0, 2.0, 5.0):
+            T = np.eye(4, dtype=np.float64)
+            T[0, 3] = x
+            refs.append(T)
+        # Same translation as idx 1, flipped viewing direction
+        T_flip = np.eye(4, dtype=np.float64)
+        T_flip[0, 3] = 2.0
+        T_flip[2, 2] = -1.0
+        T_flip[0, 0] = -1.0
+        refs.append(T_flip)
+
+        tgt = np.eye(4, dtype=np.float64)
+        tgt[0, 3] = 2.1
+        self.assertEqual(select_nearest_reference_idx(tgt, np.stack(refs)), 1)
+
+    def test_build_lateral_shift_c2w(self) -> None:
+        base = np.eye(4, dtype=np.float64)
+        # Rotate 90 deg around Y so local +X points along -Z
+        base[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+        shifted = build_lateral_shift_c2w(base, shift_m=1.5, metric_to_norm=0.2)
+        np.testing.assert_allclose(shifted[:3, 3], np.array([0.0, 0.0, -0.3]), atol=1e-12)
+        np.testing.assert_allclose(base[:3, 3], np.zeros(3), atol=1e-12)
+
+    def test_laplacian_sharpness_and_cam_match(self) -> None:
+        flat = np.full((64, 64, 3), 128, dtype=np.uint8)
+        rng = np.random.default_rng(5)
+        textured = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+        self.assertAlmostEqual(compute_image_sharpness_laplacian(flat), 0.0, places=9)
+        self.assertGreater(compute_image_sharpness_laplacian(textured), 100.0)
+        self.assertTrue(_is_cam_match("0000_CAM_FRONT.jpg", "CAM_FRONT"))
+        self.assertFalse(_is_cam_match("0000_CAM_FRONT_LEFT.jpg", "CAM_FRONT"))
+        self.assertFalse(_is_cam_match("0000_CAM_FRONT_RIGHT.jpg", "CAM_FRONT"))
+
+    def test_phase3_script_ast_valid(self) -> None:
+        script_path = PROJECT_ROOT / "scripts" / "run_phase3_difix3d_colab.py"
         self.assertTrue(script_path.is_file(), f"Missing script: {script_path}")
         ast.parse(script_path.read_text(encoding="utf-8"), filename=script_path.name)
 
