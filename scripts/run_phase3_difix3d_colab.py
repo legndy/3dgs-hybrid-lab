@@ -155,6 +155,19 @@ def _is_cam_match(image_name: str, cam_filter: Optional[str]) -> bool:
     return stem.endswith(f"_{cam_filter}") or stem == cam_filter
 
 
+def resolve_gt_poses_path(data_dir: Path, work_prep: Path) -> Path:
+    """Resolve `gt_poses.json` from `data_dir`, falling back to `gt_colmap`."""
+    direct = Path(data_dir) / "gt_poses.json"
+    if direct.is_file():
+        return direct
+    fallback = Path(work_prep) / "gt_colmap" / "gt_poses.json"
+    if fallback.is_file():
+        return fallback
+    raise FileNotFoundError(
+        f"Could not find gt_poses.json at {direct} or {fallback}"
+    )
+
+
 def _ckpt_step(path: Path) -> int:
     m = re.search(r"ckpt_(\d+)", path.stem)
     return int(m.group(1)) if m else -1
@@ -1296,6 +1309,7 @@ def _run_difix_distillation(
     wave1_steps: int = 400,
     wave2_steps: int = 400,
     shifts_eval: Sequence[float] = (-1.5, 0.0, 1.5, 3.0),
+    force: bool = False,
 ) -> Dict[str, Any]:
     import torch
     import torch.nn.functional as F
@@ -1381,7 +1395,7 @@ def _run_difix_distillation(
         return [seq[int(j)] for j in idxs]
 
     # Keep frozen copy of raw_before renders for comparison
-    gt_payload = json.loads((data_dir / "gt_poses.json").read_text(encoding="utf-8"))
+    gt_payload = json.loads(resolve_gt_poses_path(data_dir, work_prep).read_text(encoding="utf-8"))
     gt_names_front = [
         Path(f["name"]).name
         for f in gt_payload["frames"]
@@ -1390,6 +1404,72 @@ def _run_difix_distillation(
     eval_records = _get_cam_front_keyframe_records(parser, trainset, pose_adjust, gt_names_front)
     eval_sel = [0, len(eval_records) // 2, max(len(eval_records) - 1, 0)]
     eval_mid = eval_records[eval_sel[1]]
+
+    # Reuse completed distillation from Drive if available (renders 4 mid rows in ~8s)
+    out_dir = work_exp / out_name
+    drive_out_dir = drive_exp / out_name
+    cached_metrics_p = drive_out_dir / "difix_metrics.json"
+    cached_ckpt_p = drive_out_dir / "ckpts" / "ckpt_difix_distilled.pt"
+    if not force and cached_metrics_p.is_file() and cached_ckpt_p.is_file():
+        print(f"\n[SKIP] {out_name} already completed on Drive; loading cache & rendering mid rows.", flush=True)
+        if not (out_dir / "ckpts" / "ckpt_difix_distilled.pt").is_file():
+            _sync_dir(drive_out_dir, out_dir)
+        metrics_out = json.loads((out_dir / "difix_metrics.json").read_text(encoding="utf-8"))
+        d_ckpt = torch.load(str(out_dir / "ckpts" / "ckpt_difix_distilled.pt"), map_location="cuda", weights_only=False)
+        d_sp = d_ckpt["splats"]
+        dm = d_sp["means"].cuda().float().detach()
+        dq = d_sp["quats"].cuda().float().detach()
+        ds = d_sp["scales"].cuda().float().detach()
+        do = d_sp["opacities"].cuda().float().detach()
+        dsh0 = d_sp["sh0"].cuda().float().detach()
+        dshN = d_sp["shN"].cuda().float().detach()
+        pv = metrics_out.get("pre_val", {})
+        qv = metrics_out.get("post_val", {})
+
+        pipe.to("cuda")
+        t_rb, t_fb, t_rd, t_fd = [], [], [], []
+        for sh_m in shifts_eval:
+            c2w_s = build_lateral_shift_c2w(eval_mid["c2w"], sh_m, metric_to_norm)
+            w2c_s = np.linalg.inv(c2w_s)
+            ridx = select_nearest_reference_idx(c2w_s, train_c2ws)
+            raw_b = _render_rgb_u8(
+                means_orig, quats_orig, scales_orig, opac_orig, sh0_orig, shN_orig,
+                w2c_s, eval_mid["K"], eval_mid["W"], eval_mid["H"], sh_degree
+            )
+            fix_b = _run_difix_single(pipe, raw_b, train_imgs_u8[ridx])
+            raw_d = _render_rgb_u8(
+                dm, dq, ds, do, dsh0, dshN,
+                w2c_s, eval_mid["K"], eval_mid["W"], eval_mid["H"], sh_degree
+            )
+            fix_d = _run_difix_single(pipe, raw_d, train_imgs_u8[ridx])
+            t_rb.append(_annotate_tile(raw_b, f"Raw f={eval_mid['fi']} {sh_m:+.1f}m"))
+            t_fb.append(_annotate_tile(fix_b, f"Fix f={eval_mid['fi']} {sh_m:+.1f}m"))
+            t_rd.append(_annotate_tile(raw_d, f"DistRaw f={eval_mid['fi']} {sh_m:+.1f}m"))
+            t_fd.append(_annotate_tile(fix_d, f"DistFix f={eval_mid['fi']} {sh_m:+.1f}m"))
+        pipe.to("cpu")
+        torch.cuda.empty_cache()
+
+        return {
+            **metrics_out,
+            "rows": {
+                "raw_before": _make_labeled_row(
+                    t_rb,
+                    f"{out_name} | 1) Before Distillation (Raw {pv.get('render_fps')} FPS | val PSNR={pv.get('psnr')} LPIPS={pv.get('lpips')})",
+                ),
+                "postfix_before": _make_labeled_row(
+                    t_fb,
+                    f"{out_name} | 2) Before Distillation + 1-Step Difix3D+ Post-Fix",
+                ),
+                "distilled_raw": _make_labeled_row(
+                    t_rd,
+                    f"{out_name} | 3) Difix3D+ Distilled (Raw {qv.get('render_fps')} FPS | val PSNR={qv.get('psnr')} LPIPS={qv.get('lpips')})",
+                ),
+                "distilled_postfix": _make_labeled_row(
+                    t_fd,
+                    f"{out_name} | 4) Difix3D+ Distilled + 1-Step Difix3D+ Post-Fix",
+                ),
+            },
+        }
 
     pipe.to("cuda")
     raw_before_cache: Dict[Tuple[int, float], np.ndarray] = {}
@@ -1726,7 +1806,7 @@ def _render_single_mid_row(
     sh_degree = int(round(math.sqrt(sh0.shape[1] + shN.shape[1]) - 1))
     pose_adjust = _load_pose_adjust_module(ckpt, gsplat_dir) if apply_pose_opt else None
 
-    gt_payload = json.loads((data_dir / "gt_poses.json").read_text(encoding="utf-8"))
+    gt_payload = json.loads(resolve_gt_poses_path(data_dir, work_prep).read_text(encoding="utf-8"))
     gt_names = [Path(f["name"]).name for f in gt_payload["frames"] if _is_cam_match(Path(f["name"]).name, "CAM_FRONT")]
     records = _get_cam_front_keyframe_records(parser, trainset, pose_adjust, gt_names)
     mid_rec = records[len(records) // 2]
@@ -1839,6 +1919,7 @@ def main() -> int:
                 cam_filter="CAM_FRONT",
                 wave1_steps=args.distill_steps_wave1,
                 wave2_steps=args.distill_steps_wave2,
+                force=args.force,
             )
         elif _sorted_ckpts(work_exp / "exp_a_gt_15k" / "ckpts"):
             track_a_3cam_difix_res = _run_difix_distillation(
@@ -1851,6 +1932,7 @@ def main() -> int:
                 cam_filter="CAM_FRONT",
                 wave1_steps=args.distill_steps_wave1,
                 wave2_steps=args.distill_steps_wave2,
+                force=args.force,
             )
 
         # Stage 4C: Track B VGGT-v2 Full Progressive Difix3D+ Distillation (zero GT poses / zero LiDAR)
@@ -1864,6 +1946,7 @@ def main() -> int:
             cam_filter="CAM_FRONT",
             wave1_steps=args.distill_steps_wave1,
             wave2_steps=args.distill_steps_wave2,
+            force=args.force,
         )
 
         # Release Difix before final thumbnail rendering
@@ -1966,6 +2049,19 @@ def main() -> int:
         shutil.copy2(bench_local, bench_drive)
         os.sync()
 
+        def _brief(d: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            if not d:
+                return None
+            keys = ("out_name", "exp_name", "num_gs", "pre_train", "post_train", "pre_val", "post_val", "val_metrics", "off_traj_laplacian_mean", "off_traj_laplacian_raw", "off_traj_laplacian_postfix", "timings_s")
+            return {k: d[k] for k in keys if k in d}
+
+        compact_summary = {
+            "track_a_1cam_postfix": _brief(full_bench["track_a_1cam_postfix"]),
+            "track_a_3cam_difix": _brief(full_bench["track_a_3cam_difix"]),
+            "track_b_vggt_v2_difix": _brief(full_bench["track_b_vggt_v2_difix"]),
+        }
+        print("\n=== COMPACT BENCHMARK SUMMARY ===", flush=True)
+        print(json.dumps(compact_summary, indent=2), flush=True)
         print("\n=== PHASE 3 COMPLETE ===", flush=True)
         print(f"Saved: {bench_drive}", flush=True)
         print(f"Saved: {grand_jpg_drive} ({grand_jpg_drive.stat().st_size:,} bytes)", flush=True)

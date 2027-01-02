@@ -51,6 +51,7 @@ from run_phase3_difix3d_colab import (
     build_lateral_shift_c2w,
     compute_image_sharpness_laplacian,
     pad_to_multiple,
+    resolve_gt_poses_path,
     select_nearest_reference_idx,
     unpad_from_multiple,
 )
@@ -399,6 +400,24 @@ class TestPhase3DifixHelpers(unittest.TestCase):
         script_path = PROJECT_ROOT / "scripts" / "run_phase3_difix3d_colab.py"
         self.assertTrue(script_path.is_file(), f"Missing script: {script_path}")
         ast.parse(script_path.read_text(encoding="utf-8"), filename=script_path.name)
+
+    def test_resolve_gt_poses_path_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_prep = Path(tmp)
+            gt_dir = work_prep / "gt_colmap"
+            vggt_dir = work_prep / "vggt_colmap_v2"
+            gt_dir.mkdir(parents=True)
+            vggt_dir.mkdir(parents=True)
+            gt_poses = gt_dir / "gt_poses.json"
+            gt_poses.write_text('{"frames": []}', encoding="utf-8")
+
+            # vggt_colmap_v2 lacks gt_poses.json -> must fall back to gt_colmap/gt_poses.json
+            self.assertEqual(resolve_gt_poses_path(vggt_dir, work_prep), gt_poses)
+
+            # When data_dir has its own gt_poses.json -> prefer direct
+            custom_poses = vggt_dir / "gt_poses.json"
+            custom_poses.write_text('{"frames": [1]}', encoding="utf-8")
+            self.assertEqual(resolve_gt_poses_path(vggt_dir, work_prep), custom_poses)
 
 
 if __name__ == "__main__":
